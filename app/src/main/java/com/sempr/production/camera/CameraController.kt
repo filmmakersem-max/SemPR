@@ -581,7 +581,7 @@ class CameraController(private val context: Context) {
             rec.setAudioSource(MediaRecorder.AudioSource.CAMCORDER)
             rec.setVideoSource(MediaRecorder.VideoSource.SURFACE)
             rec.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-            rec.setVideoEncodingProfile(opt.profile)
+            rec.setVideoProfile(opt.profile)
             rec.setVideoFrameRate(fps)
             rec.setVideoEncodingBitRate(bitrate)
             rec.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
