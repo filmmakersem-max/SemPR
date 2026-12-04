@@ -1,5 +1,14 @@
 package com.sempr.production.camera
 
+import android.app.Activity
+import android.content.pm.ActivityInfo
+import android.graphics.Matrix
+import android.graphics.RectF
+import android.hardware.display.DisplayManager
+import android.view.Surface
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.ui.platform.LocalConfiguration
 import android.content.Intent
 import android.content.IntentFilter
 import android.hardware.Sensor
@@ -94,8 +103,11 @@ private val focalStops = listOf(13, 18, 24, 35, 50, 70, 85, 135, 200, 300)
 @Composable
 fun CameraScreen(initialMode: CaptureMode, onBack: () -> Unit) {
     val context = LocalContext.current
+    val activity = context as? Activity
     val controller = remember { CameraController(context.applicationContext).also { it.setInitialMode(initialMode) } }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val config = LocalConfiguration.current
+    val landscape = config.screenWidthDp > config.screenHeightDp
 
     DisposableEffect(lifecycle) {
         val obs = LifecycleEventObserver { _, e ->
@@ -110,6 +122,7 @@ fun CameraScreen(initialMode: CaptureMode, onBack: () -> Unit) {
         onDispose {
             lifecycle.removeObserver(obs)
             controller.release()
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER
         }
     }
 
@@ -128,6 +141,37 @@ fun CameraScreen(initialMode: CaptureMode, onBack: () -> Unit) {
     var batteryTemp by remember { mutableFloatStateOf(0f) }
     var thermal by remember { mutableStateOf("норма") }
     var freeBytes by remember { mutableLongStateOf(0L) }
+    var displayRotation by remember { mutableIntStateOf(0) }
+
+    val rec = controller.isRecording
+    // Во время записи интерфейс не поворачивается
+    LaunchedEffect(rec) {
+        activity?.requestedOrientation =
+            if (rec) ActivityInfo.SCREEN_ORIENTATION_LOCKED else ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+    }
+
+    // Поворот экрана (включая 90° → 270° без смены размера)
+    DisposableEffect(Unit) {
+        val dm = context.getSystemService(DisplayManager::class.java)
+        fun refresh() {
+            val r = textureView?.display?.rotation ?: Surface.ROTATION_0
+            displayRotation = r
+            textureView?.let { configureTransform(it, controller.previewSize) }
+        }
+        val l = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(id: Int) {}
+            override fun onDisplayRemoved(id: Int) {}
+            override fun onDisplayChanged(id: Int) { refresh() }
+        }
+        dm.registerDisplayListener(l, null)
+        onDispose { dm.unregisterDisplayListener(l) }
+    }
+    LaunchedEffect(controller.previewSize, landscape, textureView) {
+        textureView?.let {
+            displayRotation = it.display?.rotation ?: Surface.ROTATION_0
+            configureTransform(it, controller.previewSize)
+        }
+    }
 
     LaunchedEffect(showHisto, textureView) {
         while (showHisto) {
@@ -187,18 +231,22 @@ fun CameraScreen(initialMode: CaptureMode, onBack: () -> Unit) {
     val cam = controller.camera
     val s = controller.settings
     val opt = controller.option
-    val rec = controller.isRecording
     val video = controller.mode == CaptureMode.VIDEO
 
     fun selectUiMode(m: UiMode) {
         if (rec) return
+        val wasCinema = uiMode == UiMode.CINEMA
         uiMode = m
+        if (wasCinema && m != UiMode.CINEMA) {
+            controller.leaveCinema()
+            guide = 0f
+        }
         when (m) {
             UiMode.PHOTO -> controller.selectMode(CaptureMode.PHOTO)
             UiMode.VIDEO -> controller.selectMode(CaptureMode.VIDEO)
             UiMode.CINEMA -> {
                 controller.selectMode(CaptureMode.VIDEO)
-                controller.applyCinemaPreset()
+                controller.message = controller.applyCinemaPreset()
                 guide = 2.39f
             }
             UiMode.PRO -> {
@@ -208,53 +256,57 @@ fun CameraScreen(initialMode: CaptureMode, onBack: () -> Unit) {
         }
     }
 
-    Column(Modifier.fillMaxSize().background(Color.Black)) {
-        // ---- Верхние чипы как в макете ----
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+    // ---------- Блоки интерфейса ----------
+
+    val topChips: @Composable () -> Unit = {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(
                 Icons.Outlined.ArrowBack, "Назад", tint = SemColors.Cream,
                 modifier = Modifier.size(40.dp).clickable(enabled = !rec, onClick = onBack).padding(8.dp),
             )
-            Row(Modifier.weight(1f).horizontalScroll(rememberScrollState())) {
+            Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
                 if (video) {
-                    TopChip(opt?.hdr?.title ?: "SDR", hdr = opt?.hdr != null && opt.hdr != HdrMode.SDR) { panel = Panel.FORMAT }
+                    TopChip(opt?.hdr?.title ?: "SDR", hdr = opt != null && opt.hdr != HdrMode.SDR) { panel = Panel.FORMAT }
                     TopChip("${opt?.quality ?: "—"} ${s.fps}") { panel = Panel.FPS }
-                    TopChip(opt?.let { DeviceScanner.codecName(it.codec) } ?: "—") { panel = Panel.FORMAT }
+                    TopChip(if (controller.hdr == HdrMode.SDR) s.profile.title else "${controller.hdr.title} 10-бит") { panel = Panel.FORMAT }
                 } else {
                     val js = cam?.jpegSize
                     TopChip("JPEG ${js?.let { (it.width.toLong() * it.height / 1_000_000) } ?: 0} Мп") {}
                 }
-                TopChip(guideOptions.firstOrNull { it.second == guide }?.first?.let { if (it == "Нет") "Рамка" else it } ?: "Рамка") {
+                TopChip(guideOptions.firstOrNull { it.second == guide }?.first?.let { if (it == "Нет") "Рамка" else if (it.contains(':')) it else "$it:1" } ?: "Рамка") {
                     panel = Panel.MONITOR
+                }
+                if (controller.cropAspect > 0f && video) {
+                    Text("✂ файл ${controller.cropAspect}:1", color = SemColors.Gold, fontSize = 11.sp, modifier = Modifier.padding(start = 2.dp))
                 }
             }
         }
+    }
 
-        // ---- Превью ----
-        Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+    val previewArea: @Composable (Modifier) -> Unit = { mod ->
+        Box(mod, contentAlignment = Alignment.Center) {
             val ps = controller.previewSize
-            val viewAspect = ps.height.toFloat() / ps.width.toFloat()
-            Box(Modifier.fillMaxWidth().aspectRatio(viewAspect)) {
+            val ratio = if (landscape) ps.width.toFloat() / ps.height else ps.height.toFloat() / ps.width
+            Box(Modifier.aspectRatio(ratio, matchHeightConstraintsFirst = landscape)) {
                 AndroidView(
                     factory = { ctx ->
-                        TextureView(ctx).also {
-                            it.surfaceTextureListener = controller.surfaceListener
-                            textureView = it
+                        TextureView(ctx).also { tv ->
+                            tv.surfaceTextureListener = controller.surfaceListener
+                            tv.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                                configureTransform(v as TextureView, controller.previewSize)
+                            }
+                            textureView = tv
                         }
                     },
                     modifier = Modifier.fillMaxSize(),
                 )
-                Overlays(showGrid, showLevel, roll, guide, controller.deviceOrientation)
+                Overlays(showGrid, showLevel, roll, guide, controller.deviceOrientation, displayRotation * 90)
                 if (showHisto) Histogram(histo, clipHi, clipLo, Modifier.align(Alignment.BottomStart).padding(6.dp))
 
-                // левая колонка инструментов
                 Column(
                     Modifier.align(Alignment.CenterStart).padding(start = 6.dp)
                         .background(Color(0x99000000), RoundedCornerShape(12.dp)).padding(4.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     RailIcon(Icons.Outlined.BarChart, showHisto) { showHisto = !showHisto }
                     RailIcon(Icons.Outlined.GridOn, showGrid) { showGrid = !showGrid }
@@ -262,8 +314,6 @@ fun CameraScreen(initialMode: CaptureMode, onBack: () -> Unit) {
                     RailIcon(Icons.Outlined.Cameraswitch, panel == Panel.LENS) { panel = if (panel == Panel.LENS) null else Panel.LENS }
                     RailIcon(Icons.Outlined.Tune, panel != null && panel != Panel.LENS) { panel = if (panel == null) Panel.ISO else null }
                 }
-
-                // правая колонка показаний
                 Column(
                     Modifier.align(Alignment.CenterEnd).padding(end = 6.dp)
                         .background(Color(0x99000000), RoundedCornerShape(12.dp)).padding(vertical = 4.dp, horizontal = 2.dp),
@@ -276,7 +326,6 @@ fun CameraScreen(initialMode: CaptureMode, onBack: () -> Unit) {
                     Readout("Focus", if (s.focusAuto) "AF" else "MF", !s.focusAuto) { panel = Panel.FOCUS }
                     Readout("EV", String.format(Locale.US, "%+d", s.ev), s.ev != 0) { panel = Panel.EV }
                 }
-
                 if (rec) {
                     val sec = ((now - controller.recordStartMs) / 1000).coerceAtLeast(0)
                     Text(
@@ -287,7 +336,8 @@ fun CameraScreen(initialMode: CaptureMode, onBack: () -> Unit) {
                     )
                 }
             }
-            controller.message?.let { msg ->
+            val note = controller.cropStatus ?: controller.message
+            note?.let { msg ->
                 Text(
                     msg, color = SemColors.Cream, fontSize = 12.sp,
                     modifier = Modifier.align(Alignment.TopCenter).padding(8.dp)
@@ -312,33 +362,35 @@ fun CameraScreen(initialMode: CaptureMode, onBack: () -> Unit) {
                 }
             }
         }
+    }
 
-        // ---- Полоса фокусных расстояний (эквивалент 35 мм) ----
+    val focalStrip: @Composable () -> Unit = {
         val base = cam?.eqMm
         val zr = cam?.zoomRange
         if (base != null && zr != null) {
             val stops = focalStops.filter { mm -> mm.toFloat() / base in zr.lower..zr.upper }
             val currentMm = (base * s.zoom).roundToInt()
             Row(
-                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 6.dp),
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 10.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 stops.forEach { mm ->
                     val active = abs(currentMm - mm) <= 1
                     Box(
-                        Modifier.padding(end = 6.dp).size(40.dp)
+                        Modifier.padding(end = 4.dp).size(38.dp)
                             .border(1.5.dp, if (active) SemColors.Gold else Color.Transparent, CircleShape)
                             .clickable { controller.setZoomForMm(mm) },
                         contentAlignment = Alignment.Center,
                     ) {
-                        Text("$mm", color = if (active) SemColors.Gold else SemColors.Cream, fontSize = 13.sp, fontWeight = if (active) FontWeight.Bold else FontWeight.Normal)
+                        Text("$mm", color = if (active) SemColors.Gold else SemColors.Cream, fontSize = 12.sp, fontWeight = if (active) FontWeight.Bold else FontWeight.Normal)
                     }
                 }
-                Text("мм экв. · сейчас ${currentMm}мм", color = SemColors.Muted, fontSize = 10.sp)
+                Text("мм экв. · ${currentMm}мм", color = SemColors.Muted, fontSize = 10.sp)
             }
         }
+    }
 
-        // ---- Панель настройки ----
+    val panelArea: @Composable () -> Unit = {
         val p = panel
         if (p != null && cam != null) {
             Column(Modifier.fillMaxWidth().background(SemColors.Graphite)) {
@@ -349,7 +401,7 @@ fun CameraScreen(initialMode: CaptureMode, onBack: () -> Unit) {
                         if (visible) SemChip(item.title, p == item) { panel = item }
                     }
                 }
-                Box(Modifier.fillMaxWidth().height(118.dp).padding(horizontal = 12.dp, vertical = 6.dp)) {
+                Box(Modifier.fillMaxWidth().height(if (p == Panel.FORMAT) 190.dp else 124.dp).padding(horizontal = 12.dp, vertical = 6.dp)) {
                     PanelContent(
                         panel = p, controller = controller, cam = cam,
                         showGrid = showGrid, onGrid = { showGrid = it },
@@ -360,15 +412,13 @@ fun CameraScreen(initialMode: CaptureMode, onBack: () -> Unit) {
                 }
             }
         }
+    }
 
-        // ---- Режимы и спуск ----
-        Row(
-            Modifier.fillMaxWidth().padding(top = 8.dp),
-            horizontalArrangement = Arrangement.Center,
-        ) {
+    val modeRow: @Composable () -> Unit = {
+        Row(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.Center) {
             UiMode.entries.forEach { m ->
                 Column(
-                    Modifier.clickable(enabled = !rec) { selectUiMode(m) }.padding(horizontal = 14.dp, vertical = 4.dp),
+                    Modifier.clickable(enabled = !rec) { selectUiMode(m) }.padding(horizontal = 12.dp, vertical = 4.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Text(m.title, color = if (uiMode == m) SemColors.Cream else SemColors.Muted, fontSize = 15.sp,
@@ -378,10 +428,10 @@ fun CameraScreen(initialMode: CaptureMode, onBack: () -> Unit) {
                 }
             }
         }
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+    }
+
+    val shutterRow: @Composable () -> Unit = {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 val minutes = opt?.let {
                     val bps = it.bitrate.toLong() * s.fps / maxOf(1, it.frameRate) + 256_000L
@@ -392,17 +442,65 @@ fun CameraScreen(initialMode: CaptureMode, onBack: () -> Unit) {
                     String.format(Locale.US, "%.0f°C · %s", batteryTemp, thermal),
                     color = if (thermal == "норма" || thermal == "лёгкий нагрев") SemColors.Muted else SemColors.Amber, fontSize = 11.sp,
                 )
-                Text(exposureLine(controller), color = SemColors.Muted, fontSize = 10.sp, fontFamily = FontFamily.Monospace, maxLines = 1)
             }
-            ShutterButton(
-                mode = controller.mode, recording = rec,
-                enabled = !controller.busy || rec,
-            ) {
+            ShutterButton(mode = controller.mode, recording = rec, enabled = !controller.busy || rec) {
                 if (video) controller.toggleRecording() else controller.takePhoto()
             }
             Spacer(Modifier.weight(1f))
         }
     }
+
+    // ---------- Раскладка ----------
+    if (landscape) {
+        Row(Modifier.fillMaxSize().background(Color.Black)) {
+            Column(Modifier.weight(1f).fillMaxHeight()) {
+                topChips()
+                previewArea(Modifier.weight(1f).fillMaxWidth())
+            }
+            Column(
+                Modifier.width(270.dp).fillMaxHeight().background(SemColors.Black).verticalScroll(rememberScrollState()),
+            ) {
+                shutterRow()
+                modeRow()
+                focalStrip()
+                panelArea()
+                Text(exposureLine(controller), color = SemColors.Muted, fontSize = 10.sp, fontFamily = FontFamily.Monospace,
+                    modifier = Modifier.padding(10.dp))
+            }
+        }
+    } else {
+        Column(Modifier.fillMaxSize().background(Color.Black)) {
+            topChips()
+            previewArea(Modifier.weight(1f).fillMaxWidth())
+            focalStrip()
+            panelArea()
+            modeRow()
+            shutterRow()
+        }
+    }
+}
+
+/** Поворачивает изображение превью под текущую ориентацию экрана (как в Camera2Basic). */
+private fun configureTransform(tv: TextureView, preview: android.util.Size) {
+    val rotation = tv.display?.rotation ?: Surface.ROTATION_0
+    val vw = tv.width.toFloat()
+    val vh = tv.height.toFloat()
+    if (vw <= 0f || vh <= 0f) return
+    val matrix = Matrix()
+    val viewRect = RectF(0f, 0f, vw, vh)
+    val bufferRect = RectF(0f, 0f, preview.height.toFloat(), preview.width.toFloat())
+    val cx = viewRect.centerX()
+    val cy = viewRect.centerY()
+    if (rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270) {
+        bufferRect.offset(cx - bufferRect.centerX(), cy - bufferRect.centerY())
+        matrix.setRectToRect(viewRect, bufferRect, Matrix.ScaleToFit.FILL)
+        val scale = maxOf(vh / preview.height, vw / preview.width)
+        matrix.postScale(scale, scale, cx, cy)
+        matrix.postRotate(90f * (rotation - 2), cx, cy)
+    } else if (rotation == Surface.ROTATION_180) {
+        matrix.postRotate(180f, cx, cy)
+    }
+    tv.setTransform(matrix)
 }
 
 @Composable
@@ -470,7 +568,7 @@ private fun ShutterButton(mode: CaptureMode, recording: Boolean, enabled: Boolea
 }
 
 @Composable
-private fun Overlays(grid: Boolean, level: Boolean, roll: Float, guide: Float, deviceOrientation: Int) {
+private fun Overlays(grid: Boolean, level: Boolean, roll: Float, guide: Float, deviceOrientation: Int, displayRotationDeg: Int) {
     Canvas(Modifier.fillMaxSize()) {
         val w = size.width
         val h = size.height
@@ -482,7 +580,8 @@ private fun Overlays(grid: Boolean, level: Boolean, roll: Float, guide: Float, d
             }
         }
         if (guide > 0f) {
-            val landscape = deviceOrientation == 90 || deviceOrientation == 270
+            // Меняем стороны, только если ориентация кадра не совпадает с ориентацией экрана
+            val landscape = (deviceOrientation == 90 || deviceOrientation == 270) != (w > h)
             val ow = if (landscape) h else w
             val oh = if (landscape) w else h
             val (rw, rh) = if (ow / oh > guide) (oh * guide) to oh else ow to (ow / guide)
@@ -498,11 +597,12 @@ private fun Overlays(grid: Boolean, level: Boolean, roll: Float, guide: Float, d
             drawRect(SemColors.Blue, Offset(left, top), Size(vw, vh), style = androidx.compose.ui.graphics.drawscope.Stroke(2f))
         }
         if (level) {
-            val nearest = (roll / 90f).roundToInt() * 90f
-            val dev = roll - nearest
+            val angle = roll - displayRotationDeg
+            val nearest = (angle / 90f).roundToInt() * 90f
+            val dev = angle - nearest
             val color = if (abs(dev) < 1f) SemColors.Green else Color.White.copy(alpha = 0.8f)
             val c = Offset(w / 2f, h / 2f)
-            rotate(roll, c) {
+            rotate(angle, c) {
                 drawLine(color, Offset(c.x - w * 0.18f, c.y), Offset(c.x - w * 0.04f, c.y), 3f)
                 drawLine(color, Offset(c.x + w * 0.04f, c.y), Offset(c.x + w * 0.18f, c.y), 3f)
             }
@@ -575,21 +675,33 @@ private fun PanelContent(
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         when (panel) {
             Panel.FORMAT -> {
+                Text("Динамический диапазон", color = SemColors.Muted, fontSize = 11.sp)
                 Row(Modifier.horizontalScroll(rememberScrollState())) {
                     HdrMode.entries.forEach { h ->
                         val ok = h in controller.hdrModes
-                        SemChip(h.title, controller.hdr == h, enabled = ok && !rec, accent = if (h == HdrMode.SDR) SemColors.Blue else SemColors.Amber) {
+                        SemChip(h.title, controller.hdr == h, enabled = ok && !rec, accent = if (h == HdrMode.SDR) SemColors.Gold else SemColors.Amber) {
                             controller.selectHdr(h)
                         }
                     }
                 }
+                HdrMode.entries.forEach { h ->
+                    controller.hdrReasons[h]?.let { Hint("${h.title}: $it") }
+                }
+                Text("Профиль изображения (SDR)", color = SemColors.Muted, fontSize = 11.sp)
+                Row(Modifier.horizontalScroll(rememberScrollState())) {
+                    ImageProfile.entries.forEach { p ->
+                        val reason = controller.profileReason(p)
+                        SemChip(p.title, s.profile == p, enabled = reason == null && !rec) { controller.update { it.copy(profile = p) } }
+                    }
+                }
+                ImageProfile.entries.forEach { p -> controller.profileReason(p)?.let { Hint("${p.title}: $it") } }
+                if (s.profile == ImageProfile.SEMPR_LOG) Hint("SemPR Log — своя кривая SemPR, не Samsung Log. В монтаже есть LUT «SemPR Log → Rec.709».")
+                Text("Качество и кодек", color = SemColors.Muted, fontSize = 11.sp)
                 Row(Modifier.horizontalScroll(rememberScrollState())) {
                     controller.options.filter { it.hdr == controller.hdr }.forEach { o ->
                         SemChip(o.label, controller.option == o, enabled = !rec) { controller.selectOption(o) }
                     }
                 }
-                val missing = HdrMode.entries.filter { it !in controller.hdrModes }
-                if (missing.isNotEmpty()) Hint("Недоступно на этой камере через Android API: ${missing.joinToString { it.title }}")
             }
             Panel.ISO -> {
                 val range = cam.isoRange

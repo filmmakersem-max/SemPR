@@ -103,6 +103,21 @@ object MediaProbe {
 
 /** Разбор .cube (Adobe/Resolve). Поддерживается 3D LUT до 65³. */
 object CubeLut {
+    const val SEMPR_LOG_NAME = "SemPR Log → Rec.709 (33³)"
+
+    /** Встроенный технический LUT: обратная кривая SemPR Log + OETF Rec.709. */
+    fun semprLogToRec709(size: Int = 33): Array<Array<IntArray>> {
+        val map = IntArray(size) { i ->
+            val y = i / (size - 1.0)
+            val lin = (Math.exp(y * Math.log(13.0)) - 1.0) / 12.0
+            val v = if (lin < 0.018) 4.5 * lin else 1.099 * Math.pow(lin, 0.45) - 0.099
+            (v.coerceIn(0.0, 1.0) * 255.0).roundToInt()
+        }
+        return Array(size) { r -> Array(size) { g -> IntArray(size) { b ->
+            (0xFF shl 24) or (map[r] shl 16) or (map[g] shl 8) or map[b]
+        } } }
+    }
+
     class Result(val name: String, val size: Int, val cube: Array<Array<IntArray>>)
 
     fun parse(context: Context, uri: Uri, fallbackName: String): Result {

@@ -85,6 +85,8 @@ import androidx.media3.transformer.Transformer
 import androidx.media3.ui.PlayerView
 import com.sempr.production.camera.FileInspector
 import com.sempr.production.camera.FileReport
+import com.sempr.production.media.Gallery
+import androidx.compose.ui.platform.LocalConfiguration
 import com.sempr.production.ui.SemChip
 import com.sempr.production.ui.theme.SemColors
 import kotlinx.coroutines.Dispatchers
@@ -98,6 +100,10 @@ import java.util.Locale
 
 private enum class Tool(val title: String) { CLIPS("Клипы"), TRIM("Обрезка"), COLOR("Цвет"), EXPORT("Экспорт") }
 private enum class ExportHdr(val title: String) { KEEP("Сохранить HDR"), TO_SDR("Перевести в SDR") }
+private enum class ExportAspect(val title: String, val ratio: Float) {
+    ORIGINAL("Исходный", 0f), A169("16:9", 16f / 9f), A239("2.39:1", 2.39f), A185("1.85:1", 1.85f),
+    A916("9:16", 9f / 16f), A45("4:5", 0.8f), A11("1:1", 1f),
+}
 private enum class ExportSize(val title: String, val height: Int) { ORIGINAL("Исходное", 0), P2160("2160p", 2160), P1080("1080p", 1080), P720("720p", 720) }
 
 @Composable
@@ -118,6 +124,7 @@ fun EditorScreen(startOnColor: Boolean, onBack: () -> Unit) {
     var hevc by remember { mutableStateOf(true) }
     var exportHdr by remember { mutableStateOf(ExportHdr.KEEP) }
     var exportSize by remember { mutableStateOf(ExportSize.ORIGINAL) }
+    var exportAspect by remember { mutableStateOf(ExportAspect.ORIGINAL) }
     var transformer by remember { mutableStateOf<Transformer?>(null) }
     var progress by remember { mutableFloatStateOf(0f) }
     var report by remember { mutableStateOf<FileReport?>(null) }
@@ -208,6 +215,7 @@ fun EditorScreen(startOnColor: Boolean, onBack: () -> Unit) {
         if (clips.isEmpty() || transformer != null) return
         player.pause()
         val effects = grade.effects().toMutableList()
+        if (exportAspect.ratio > 0f) effects += Presentation.createForAspectRatio(exportAspect.ratio, Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP)
         if (exportSize.height > 0) effects += Presentation.createForHeight(exportSize.height)
         val items = clips.map { c ->
             EditedMediaItem.Builder(mediaItem(c)).setEffects(Effects(emptyList(), effects)).build()
@@ -228,7 +236,7 @@ fun EditorScreen(startOnColor: Boolean, onBack: () -> Unit) {
                     transformer = null
                     progress = 1f
                     scope.launch {
-                        val saved = withContext(Dispatchers.IO) { saveToGallery(context, out, name) }
+                        val saved = withContext(Dispatchers.IO) { Gallery.saveVideo(context, out, name) }
                         if (saved == null) {
                             message = "Не удалось сохранить в галерею"
                         } else {
@@ -257,7 +265,10 @@ fun EditorScreen(startOnColor: Boolean, onBack: () -> Unit) {
 
     val total = clips.sumOf { it.lengthMs }
 
-    Column(Modifier.fillMaxSize().background(SemColors.Black)) {
+    val config = LocalConfiguration.current
+    val landscape = config.screenWidthDp > config.screenHeightDp
+
+    val partA: @Composable () -> Unit = {
         // ---- Шапка ----
         Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.Outlined.ArrowBack, "Назад", tint = SemColors.Cream, modifier = Modifier.size(40.dp).clickable(onClick = onBack).padding(8.dp))
@@ -338,6 +349,10 @@ fun EditorScreen(startOnColor: Boolean, onBack: () -> Unit) {
             ) { Icon(Icons.Outlined.Add, "Добавить", tint = SemColors.Gold) }
         }
 
+    }
+
+    val partB: @Composable (Modifier) -> Unit = { mod ->
+        Column(mod) {
         // ---- Инструменты ----
         Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)) {
             Tool.entries.forEach { t -> SemChip(t.title, tool == t) { tool = t } }
@@ -421,6 +436,9 @@ fun EditorScreen(startOnColor: Boolean, onBack: () -> Unit) {
                     Text("LUT", color = SemColors.Gold, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         SemChip("Импорт .cube", false) { pickLut.launch(arrayOf("*/*")) }
+                        SemChip("SemPR Log → Rec.709", grade.lutName == CubeLut.SEMPR_LOG_NAME) {
+                            grade = grade.copy(lutName = CubeLut.SEMPR_LOG_NAME, lutCube = CubeLut.semprLogToRec709(), lutOn = true)
+                        }
                         if (grade.lutCube != null) {
                             SemChip(if (grade.lutOn) "Вкл" else "Выкл", grade.lutOn) { grade = grade.copy(lutOn = !grade.lutOn) }
                             SemChip("Убрать", false) { grade = grade.copy(lutName = null, lutCube = null) }
@@ -434,7 +452,11 @@ fun EditorScreen(startOnColor: Boolean, onBack: () -> Unit) {
                     Row { SemChip("HEVC (H.265)", hevc) { hevc = true }; SemChip("H.264", !hevc) { hevc = false } }
                     Text("Динамический диапазон", color = SemColors.Muted, fontSize = 12.sp)
                     Row { ExportHdr.entries.forEach { e -> SemChip(e.title, exportHdr == e) { exportHdr = e } } }
-                    Text("Разрешение", color = SemColors.Muted, fontSize = 12.sp)
+                    Text("Формат кадра (обрезка)", color = SemColors.Muted, fontSize = 12.sp)
+                    Row(Modifier.horizontalScroll(rememberScrollState())) {
+                        ExportAspect.entries.forEach { e -> SemChip(e.title, exportAspect == e) { exportAspect = e } }
+                    }
+                    Text("Разрешение (по высоте)", color = SemColors.Muted, fontSize = 12.sp)
                     Row(Modifier.horizontalScroll(rememberScrollState())) {
                         ExportSize.entries.forEach { e -> SemChip(e.title, exportSize == e) { exportSize = e } }
                     }
@@ -462,26 +484,19 @@ fun EditorScreen(startOnColor: Boolean, onBack: () -> Unit) {
                 }
             }
         }
+        }
     }
-}
 
-private fun saveToGallery(context: Context, file: File, name: String): Uri? {
-    val values = ContentValues().apply {
-        put(MediaStore.Video.Media.DISPLAY_NAME, name)
-        put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-        put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/SemPR")
-        put(MediaStore.Video.Media.IS_PENDING, 1)
-    }
-    val resolver = context.contentResolver
-    val uri = resolver.insert(MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values) ?: return null
-    return try {
-        resolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out) } }
-        resolver.update(uri, ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }, null, null)
-        file.delete()
-        uri
-    } catch (t: Throwable) {
-        resolver.delete(uri, null, null)
-        null
+    if (landscape) {
+        Row(Modifier.fillMaxSize().background(SemColors.Black)) {
+            Column(Modifier.weight(0.56f).fillMaxHeight().verticalScroll(rememberScrollState())) { partA() }
+            partB(Modifier.weight(0.44f).fillMaxHeight())
+        }
+    } else {
+        Column(Modifier.fillMaxSize().background(SemColors.Black)) {
+            partA()
+            partB(Modifier.fillMaxWidth().weight(1f))
+        }
     }
 }
 

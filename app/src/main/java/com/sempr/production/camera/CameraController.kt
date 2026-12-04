@@ -76,6 +76,12 @@ class CameraController(private val context: Context) {
     var message by mutableStateOf<String?>(null)
     var lastReport by mutableStateOf<FileReport?>(null)
     var busy by mutableStateOf(false); private set
+    /** Почему недоступен каждый HDR-режим (null — доступен). */
+    var hdrReasons by mutableStateOf<Map<HdrMode, String?>>(emptyMap()); private set
+    /** Соотношение для настоящего кадрирования файла после записи (0 — не кадрировать). */
+    var cropAspect by mutableStateOf(0f)
+    var cropStatus by mutableStateOf<String?>(null); private set
+    private var cropJob: com.sempr.production.media.CropJob? = null
 
     val camera: CameraInfo? get() = cameras.getOrNull(cameraIndex)
 
@@ -156,6 +162,8 @@ class CameraController(private val context: Context) {
             rangeProfiles = profiles,
             awbModes = (c.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES) ?: IntArray(0)).toSet(),
             afModes = (c.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: IntArray(0)).toSet(),
+            tonemapModes = (c.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES) ?: IntArray(0)).toSet(),
+            maxCurvePoints = c.get(CameraCharacteristics.TONEMAP_MAX_CURVE_POINTS) ?: 0,
             jpegSize = map?.getOutputSizes(ImageFormat.JPEG)?.maxByOrNull { it.width.toLong() * it.height },
             previewSizes = map?.getOutputSizes(SurfaceTexture::class.java)?.toList() ?: emptyList(),
             recorderSizes = map?.getOutputSizes(MediaRecorder::class.java)?.toList() ?: emptyList(),
@@ -261,6 +269,7 @@ class CameraController(private val context: Context) {
 
     fun release() {
         pause()
+        // Кадрирование, если идёт, доделывается в фоне и сохраняет файл
         bgThread.quitSafely()
     }
 
@@ -295,10 +304,29 @@ class CameraController(private val context: Context) {
     }
 
     /** Пресет «Кино»: 24 к/с и угол затвора 180°, если камера это позволяет. */
-    fun applyCinemaPreset() {
-        val cam = camera ?: return
-        val fps = if (24 in cam.availableFps()) 24 else settings.fps
+    fun applyCinemaPreset(): String {
+        val cam = camera ?: return "Камера недоступна"
+        val list = cam.availableFps()
+        val fps = when {
+            24 in list -> 24
+            25 in list -> 25
+            else -> settings.fps
+        }
+        // Кинематографичный кадр: 4K, если есть, в текущем HDR-режиме
+        val best = options.filter { it.hdr == hdr }.firstOrNull { it.quality == "4K" } ?: option
+        if (best != null && best != option) {
+            option = best
+            restartPreview()
+        }
         update { it.copy(fps = fps, shutterAuto = !cam.manualSensor, useAngle = true, angle = 180f) }
+        cropAspect = 2.39f
+        val shutter = if (cam.manualSensor) "180°" else "авто (нет ручной выдержки)"
+        val fpsNote = if (fps == 24 || fps == 25) "$fps к/с" else "$fps к/с (24/25 камера не даёт)"
+        return "Кино: $fpsNote · затвор $shutter · кадр 2.39:1"
+    }
+
+    fun leaveCinema() {
+        cropAspect = 0f
     }
 
     fun setZoomForMm(mm: Int) {
@@ -321,6 +349,17 @@ class CameraController(private val context: Context) {
         opening = true
         options = buildOptions(cam)
         hdrModes = HdrMode.entries.filter { h -> options.any { it.hdr == h } }.ifEmpty { listOf(HdrMode.SDR) }
+        hdrReasons = HdrMode.entries.associateWith { h ->
+            when {
+                h in hdrModes -> null
+                h == HdrMode.SDR -> "нет профилей записи"
+                Build.VERSION.SDK_INT < 33 -> "нужен Android 13+"
+                h.rangeProfile !in cam.rangeProfiles ->
+                    if (cam.rangeProfiles.size <= 1) "камера ID ${cam.id} не отдаёт 10-бит сторонним приложениям"
+                    else "камера ID ${cam.id} не отдаёт ${h.title} (есть: ${cam.rangeProfiles.joinToString { com.sempr.production.capabilities.DeviceScanner.rangeProfileName(it) }})"
+                else -> "нет кодера HEVC для ${h.title}"
+            }
+        }
         if (hdr !in hdrModes) hdr = HdrMode.SDR
         option = options.firstOrNull { it.hdr == hdr && it.quality == "4K" }
             ?: options.firstOrNull { it.hdr == hdr }
@@ -549,6 +588,19 @@ class CameraController(private val context: Context) {
         if (Build.VERSION.SDK_INT >= 30) {
             cam.zoomRange?.let { b.set(CaptureRequest.CONTROL_ZOOM_RATIO, s.zoom.coerceIn(it.lower, it.upper)) }
         }
+        if (activeRangeProfile() == DynamicRangeProfiles.STANDARD) {
+            when (s.profile) {
+                ImageProfile.STANDARD -> {}
+                ImageProfile.REC709 -> if (CameraMetadata.TONEMAP_MODE_PRESET_CURVE in cam.tonemapModes) {
+                    b.set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_PRESET_CURVE)
+                    b.set(CaptureRequest.TONEMAP_PRESET_CURVE, CameraMetadata.TONEMAP_PRESET_CURVE_REC709)
+                }
+                ImageProfile.SEMPR_LOG -> if (CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE in cam.tonemapModes) {
+                    b.set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE)
+                    b.set(CaptureRequest.TONEMAP_CURVE, semprLogCurve(cam.maxCurvePoints))
+                }
+            }
+        }
         return b
     }
 
@@ -715,9 +767,14 @@ class CameraController(private val context: Context) {
                 runCatching { context.contentResolver.update(uri, values, null, null) }
                 message = "Видео сохранено: Movies/SemPR/$recordName"
                 val name = recordName
+                val aspect = cropAspect
+                val bitrateForCrop = option?.let { (it.bitrate.toLong() * settings.fps / maxOf(1, it.frameRate)).toInt() } ?: 50_000_000
                 bg.post {
                     val report = FileInspector.inspect(context, uri, name)
-                    main.post { lastReport = report }
+                    main.post {
+                        lastReport = report
+                        if (aspect > 0f) startCrop(uri, name, aspect, bitrateForCrop)
+                    }
                 }
             } else {
                 runCatching { context.contentResolver.delete(uri, null, null) }
@@ -726,9 +783,65 @@ class CameraController(private val context: Context) {
         if (resumed) restartPreview()
     }
 
+    private fun startCrop(src: Uri, name: String, aspect: Float, bitrate: Int) {
+        cropJob?.cancel()
+        val label = String.format(Locale.US, "%.2f", aspect)
+        val outName = name.removeSuffix(".mp4") + "_" + label.replace('.', '-') + ".mp4"
+        cropStatus = "Кадрирование $label:1… 0%"
+        val job = com.sempr.production.media.CropJob(
+            context, src, aspect, outName, bitrate,
+            onProgress = { p -> cropStatus = "Кадрирование $label:1… $p%" },
+            onDone = { uri, err ->
+                cropJob = null
+                cropStatus = null
+                if (uri != null) {
+                    message = "Готов файл $label:1: Movies/SemPR/$outName (оригинал 16:9 сохранён)"
+                    bg.post {
+                        val r = FileInspector.inspect(context, uri, outName)
+                        main.post { lastReport = r }
+                    }
+                } else {
+                    message = "Кадрирование не удалось: $err. Оригинал сохранён."
+                }
+            },
+        )
+        cropJob = job
+        try {
+            job.start()
+        } catch (t: Throwable) {
+            cropJob = null
+            cropStatus = null
+            message = "Кадрирование не запустилось: ${t.message}"
+        }
+    }
+
     private fun stamp(): String = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
 
+    /** Профиль доступен на текущей камере? null — да, иначе причина. */
+    fun profileReason(p: ImageProfile): String? {
+        val cam = camera ?: return "нет камеры"
+        if (mode == CaptureMode.VIDEO && hdr != HdrMode.SDR && p != ImageProfile.STANDARD) return "в HDR кривую задаёт ${hdr.title}"
+        return when (p) {
+            ImageProfile.STANDARD -> null
+            ImageProfile.REC709 -> if (CameraMetadata.TONEMAP_MODE_PRESET_CURVE in cam.tonemapModes) null else "камера не даёт кривую Rec.709"
+            ImageProfile.SEMPR_LOG -> if (CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE in cam.tonemapModes && cam.maxCurvePoints >= 16) null
+            else "камера не даёт свою тональную кривую"
+        }
+    }
+
     companion object {
+        /** Кривая SemPR Log: y = ln(1 + 12x) / ln(13). */
+        fun semprLogCurve(maxPoints: Int): android.hardware.camera2.params.TonemapCurve {
+            val n = maxPoints.coerceIn(16, 64)
+            val pts = FloatArray(n * 2)
+            for (i in 0 until n) {
+                val x = i / (n - 1f)
+                pts[i * 2] = x
+                pts[i * 2 + 1] = (ln(1.0 + 12.0 * x) / ln(13.0)).toFloat()
+            }
+            return android.hardware.camera2.params.TonemapCurve(pts, pts.copyOf(), pts.copyOf())
+        }
+
         /** Шаг ISO для слайдера (логарифмическая шкала). */
         fun isoFromSlider(v: Float, range: Range<Int>): Int {
             val lo = ln(range.lower.toDouble())

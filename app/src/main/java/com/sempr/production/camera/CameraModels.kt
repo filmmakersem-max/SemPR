@@ -30,6 +30,14 @@ enum class WbMode(val title: String, val awb: Int) {
 enum class StabMode(val title: String) { OFF("Выкл"), EIS("EIS"), PREVIEW("EIS+превью") }
 
 /**
+ * Профиль изображения для SDR-записи.
+ * STANDARD — обработка производителя; REC709 — стандартная кривая Rec.709 из Camera2;
+ * SEMPR_LOG — собственная логарифмическая кривая SemPR (НЕ Samsung Log):
+ * y = ln(1 + 12·x) / ln(13), где x — линейный сигнал камеры 0..1.
+ */
+enum class ImageProfile(val title: String) { STANDARD("Стандарт"), REC709("Rec.709"), SEMPR_LOG("SemPR Log") }
+
+/**
  * Вариант записи. [profile] != null — готовый профиль производителя (EncoderProfiles).
  * [profile] == null — собственная конфигурация HEVC Main10 (запасной путь для HDR),
  * помечается как экспериментальная; результат проверяется FileInspector.
@@ -71,6 +79,8 @@ data class CameraInfo(
     val rangeProfiles: Set<Long>,
     val awbModes: Set<Int>,
     val afModes: Set<Int>,
+    val tonemapModes: Set<Int>,
+    val maxCurvePoints: Int,
     val jpegSize: Size?,
     val previewSizes: List<Size>,
     val recorderSizes: List<Size>,
@@ -104,6 +114,7 @@ data class ManualSettings(
     val stab: StabMode = StabMode.OFF,
     val ois: Boolean = true,
     val zoom: Float = 1f,
+    val profile: ImageProfile = ImageProfile.STANDARD,
 )
 
 data class LiveValues(
