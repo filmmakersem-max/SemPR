@@ -36,6 +36,7 @@ import androidx.core.content.ContextCompat
 import com.sempr.production.camera.CameraScreen
 import com.sempr.production.camera.CaptureMode
 import com.sempr.production.capabilities.CapabilitiesScreen
+import com.sempr.production.editor.EditorScreen
 import com.sempr.production.ui.HomeScreen
 import com.sempr.production.ui.theme.SemColors
 import com.sempr.production.ui.theme.SemTheme
@@ -59,7 +60,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-enum class Screen { Home, CameraVideo, CameraPhoto, Capabilities }
+enum class Screen { Home, CameraVideo, CameraPhoto, Capabilities, Editor, Color }
 
 @Composable
 fun AppRoot() {
@@ -76,6 +77,8 @@ fun AppRoot() {
             CameraScreen(initialMode = CaptureMode.PHOTO, onBack = goHome)
         }
         Screen.Capabilities -> CapabilitiesScreen(onBack = goHome)
+        Screen.Editor -> EditorScreen(startOnColor = false, onBack = goHome)
+        Screen.Color -> EditorScreen(startOnColor = true, onBack = goHome)
     }
 }
 

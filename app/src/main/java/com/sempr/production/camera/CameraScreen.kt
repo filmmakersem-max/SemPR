@@ -1,6 +1,5 @@
 package com.sempr.production.camera
 
-import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.hardware.Sensor
@@ -32,6 +31,15 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.BarChart
+import androidx.compose.material.icons.outlined.Cameraswitch
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.GridOn
+import androidx.compose.material.icons.outlined.Straighten
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
@@ -50,6 +58,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -73,10 +82,14 @@ private enum class Panel(val title: String) {
     WB("ББ"), FPS("FPS"), STAB("Стаб."), ZOOM("Зум"), LENS("Камера"), MONITOR("Мониторинг"),
 }
 
+private enum class UiMode(val title: String) { PHOTO("Фото"), VIDEO("Видео"), CINEMA("Кино"), PRO("Pro") }
+
 private val guideOptions = listOf(
     "Нет" to 0f, "16:9" to 16f / 9f, "9:16" to 9f / 16f, "4:5" to 0.8f,
     "1:1" to 1f, "1.85" to 1.85f, "2.39" to 2.39f,
 )
+
+private val focalStops = listOf(13, 18, 24, 35, 50, 70, 85, 135, 200, 300)
 
 @Composable
 fun CameraScreen(initialMode: CaptureMode, onBack: () -> Unit) {
@@ -100,7 +113,8 @@ fun CameraScreen(initialMode: CaptureMode, onBack: () -> Unit) {
         }
     }
 
-    var panel by remember { mutableStateOf(Panel.FORMAT) }
+    var uiMode by remember { mutableStateOf(if (initialMode == CaptureMode.PHOTO) UiMode.PHOTO else UiMode.VIDEO) }
+    var panel by remember { mutableStateOf<Panel?>(null) }
     var showGrid by remember { mutableStateOf(true) }
     var showLevel by remember { mutableStateOf(true) }
     var showHisto by remember { mutableStateOf(true) }
@@ -115,7 +129,6 @@ fun CameraScreen(initialMode: CaptureMode, onBack: () -> Unit) {
     var thermal by remember { mutableStateOf("норма") }
     var freeBytes by remember { mutableLongStateOf(0L) }
 
-    // Гистограмма по реальному изображению превью
     LaunchedEffect(showHisto, textureView) {
         while (showHisto) {
             val bmp = textureView?.takeIf { it.isAvailable }?.getBitmap(128, 72)
@@ -143,7 +156,6 @@ fun CameraScreen(initialMode: CaptureMode, onBack: () -> Unit) {
         }
     }
 
-    // Уровень горизонта
     DisposableEffect(Unit) {
         val sm = context.getSystemService(SensorManager::class.java)
         val sensor = sm.getDefaultSensor(Sensor.TYPE_GRAVITY) ?: sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
@@ -157,7 +169,6 @@ fun CameraScreen(initialMode: CaptureMode, onBack: () -> Unit) {
         onDispose { sm.unregisterListener(listener) }
     }
 
-    // Таймер, температура, память
     LaunchedEffect(Unit) {
         var tick = 0
         while (true) {
@@ -176,47 +187,53 @@ fun CameraScreen(initialMode: CaptureMode, onBack: () -> Unit) {
     val cam = controller.camera
     val s = controller.settings
     val opt = controller.option
+    val rec = controller.isRecording
+    val video = controller.mode == CaptureMode.VIDEO
+
+    fun selectUiMode(m: UiMode) {
+        if (rec) return
+        uiMode = m
+        when (m) {
+            UiMode.PHOTO -> controller.selectMode(CaptureMode.PHOTO)
+            UiMode.VIDEO -> controller.selectMode(CaptureMode.VIDEO)
+            UiMode.CINEMA -> {
+                controller.selectMode(CaptureMode.VIDEO)
+                controller.applyCinemaPreset()
+                guide = 2.39f
+            }
+            UiMode.PRO -> {
+                controller.selectMode(CaptureMode.VIDEO)
+                panel = Panel.ISO
+            }
+        }
+    }
 
     Column(Modifier.fillMaxSize().background(Color.Black)) {
-        // ---- Верхняя строка ----
+        // ---- Верхние чипы как в макете ----
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+            Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
-                "‹",
-                color = SemColors.White,
-                fontSize = 26.sp,
-                modifier = Modifier.clickable(enabled = !controller.isRecording, onClick = onBack).padding(horizontal = 8.dp),
+            Icon(
+                Icons.Outlined.ArrowBack, "Назад", tint = SemColors.Cream,
+                modifier = Modifier.size(40.dp).clickable(enabled = !rec, onClick = onBack).padding(8.dp),
             )
-            Column(Modifier.weight(1f)) {
-                val formatText = if (controller.mode == CaptureMode.VIDEO) {
-                    "${opt?.quality ?: "—"} · ${s.fps} к/с · ${opt?.hdr?.title ?: "SDR"} · ${opt?.let { DeviceScanner.codecName(it.profile.codec) } ?: ""}"
+            Row(Modifier.weight(1f).horizontalScroll(rememberScrollState())) {
+                if (video) {
+                    TopChip(opt?.hdr?.title ?: "SDR", hdr = opt?.hdr != null && opt.hdr != HdrMode.SDR) { panel = Panel.FORMAT }
+                    TopChip("${opt?.quality ?: "—"} ${s.fps}") { panel = Panel.FPS }
+                    TopChip(opt?.let { DeviceScanner.codecName(it.codec) } ?: "—") { panel = Panel.FORMAT }
                 } else {
                     val js = cam?.jpegSize
-                    "Фото · ${js?.width ?: 0}×${js?.height ?: 0} JPEG"
+                    TopChip("JPEG ${js?.let { (it.width.toLong() * it.height / 1_000_000) } ?: 0} Мп") {}
                 }
-                Text(formatText, color = SemColors.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                Text(exposureLine(controller), color = SemColors.Muted, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
-            }
-            Column(horizontalAlignment = Alignment.End) {
-                val minutes = opt?.let {
-                    val bps = it.profile.bitrate.toLong() * s.fps / maxOf(1, it.profile.frameRate) + 256_000L
-                    freeBytes * 8 / bps / 60
+                TopChip(guideOptions.firstOrNull { it.second == guide }?.first?.let { if (it == "Нет") "Рамка" else it } ?: "Рамка") {
+                    panel = Panel.MONITOR
                 }
-                Text(
-                    if (controller.mode == CaptureMode.VIDEO && minutes != null) "≈$minutes мин" else "${freeBytes / 1_073_741_824} ГБ",
-                    color = SemColors.Muted, fontSize = 11.sp,
-                )
-                Text(
-                    String.format(Locale.US, "%.0f°C · %s", batteryTemp, thermal),
-                    color = if (thermal == "норма" || thermal == "лёгкий нагрев") SemColors.Muted else SemColors.Amber,
-                    fontSize = 11.sp,
-                )
             }
         }
 
-        // ---- Превью и оверлеи ----
+        // ---- Превью ----
         Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
             val ps = controller.previewSize
             val viewAspect = ps.height.toFloat() / ps.width.toFloat()
@@ -231,96 +248,196 @@ fun CameraScreen(initialMode: CaptureMode, onBack: () -> Unit) {
                     modifier = Modifier.fillMaxSize(),
                 )
                 Overlays(showGrid, showLevel, roll, guide, controller.deviceOrientation)
-                if (showHisto) {
-                    Histogram(histo, clipHi, clipLo, Modifier.align(Alignment.TopStart).padding(6.dp))
+                if (showHisto) Histogram(histo, clipHi, clipLo, Modifier.align(Alignment.BottomStart).padding(6.dp))
+
+                // левая колонка инструментов
+                Column(
+                    Modifier.align(Alignment.CenterStart).padding(start = 6.dp)
+                        .background(Color(0x99000000), RoundedCornerShape(12.dp)).padding(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    RailIcon(Icons.Outlined.BarChart, showHisto) { showHisto = !showHisto }
+                    RailIcon(Icons.Outlined.GridOn, showGrid) { showGrid = !showGrid }
+                    RailIcon(Icons.Outlined.Straighten, showLevel) { showLevel = !showLevel }
+                    RailIcon(Icons.Outlined.Cameraswitch, panel == Panel.LENS) { panel = if (panel == Panel.LENS) null else Panel.LENS }
+                    RailIcon(Icons.Outlined.Tune, panel != null && panel != Panel.LENS) { panel = if (panel == null) Panel.ISO else null }
                 }
-                if (controller.isRecording) {
+
+                // правая колонка показаний
+                Column(
+                    Modifier.align(Alignment.CenterEnd).padding(end = 6.dp)
+                        .background(Color(0x99000000), RoundedCornerShape(12.dp)).padding(vertical = 4.dp, horizontal = 2.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    val lv = controller.live
+                    Readout("ISO", lv.iso?.toString() ?: "—", !s.isoAuto) { panel = Panel.ISO }
+                    Readout("Shutter", lv.exposureNs?.let { DeviceScanner.shutter(it) } ?: "—", !s.shutterAuto) { panel = Panel.SHUTTER }
+                    Readout("WB", if (s.wb == WbMode.AUTO) "AWB" else s.wb.title, s.wb != WbMode.AUTO || s.awbLock) { panel = Panel.WB }
+                    Readout("Focus", if (s.focusAuto) "AF" else "MF", !s.focusAuto) { panel = Panel.FOCUS }
+                    Readout("EV", String.format(Locale.US, "%+d", s.ev), s.ev != 0) { panel = Panel.EV }
+                }
+
+                if (rec) {
                     val sec = ((now - controller.recordStartMs) / 1000).coerceAtLeast(0)
-                    Row(
-                        Modifier.align(Alignment.TopCenter).padding(top = 6.dp)
-                            .background(SemColors.Red, RoundedCornerShape(6.dp))
-                            .padding(horizontal = 8.dp, vertical = 3.dp),
-                    ) {
-                        Text(
-                            String.format(Locale.US, "● REC %02d:%02d:%02d", sec / 3600, (sec / 60) % 60, sec % 60),
-                            color = Color.White, fontSize = 12.sp, fontFamily = FontFamily.Monospace,
-                        )
-                    }
+                    Text(
+                        String.format(Locale.US, "● REC %02d:%02d:%02d", sec / 3600, (sec / 60) % 60, sec % 60),
+                        color = Color.White, fontSize = 12.sp, fontFamily = FontFamily.Monospace,
+                        modifier = Modifier.align(Alignment.TopCenter).padding(top = 6.dp)
+                            .background(SemColors.Red, RoundedCornerShape(6.dp)).padding(horizontal = 8.dp, vertical = 3.dp),
+                    )
                 }
             }
             controller.message?.let { msg ->
                 Text(
-                    msg,
-                    color = SemColors.White,
-                    fontSize = 12.sp,
-                    modifier = Modifier.align(Alignment.BottomCenter).padding(8.dp)
-                        .background(Color(0xCC15171A), RoundedCornerShape(8.dp))
-                        .clickable { controller.message = null }
-                        .padding(10.dp),
+                    msg, color = SemColors.Cream, fontSize = 12.sp,
+                    modifier = Modifier.align(Alignment.TopCenter).padding(8.dp)
+                        .background(Color(0xE0191A18), RoundedCornerShape(8.dp))
+                        .clickable { controller.message = null }.padding(10.dp),
                 )
             }
             controller.lastReport?.let { rep ->
                 Column(
                     Modifier.align(Alignment.Center).padding(16.dp)
-                        .background(Color(0xF015171A), RoundedCornerShape(12.dp))
-                        .border(1.dp, SemColors.Line, RoundedCornerShape(12.dp))
+                        .background(Color(0xF2191A18), RoundedCornerShape(14.dp))
+                        .border(1.dp, SemColors.GoldDeep, RoundedCornerShape(14.dp))
                         .clickable { controller.lastReport = null }
-                        .padding(14.dp)
-                        .verticalScroll(rememberScrollState()),
+                        .padding(14.dp).verticalScroll(rememberScrollState()),
                 ) {
-                    Text("Проверка файла", color = SemColors.White, fontWeight = FontWeight.SemiBold)
+                    Text("Проверка файла", color = SemColors.Gold, fontWeight = FontWeight.SemiBold)
                     Text(rep.title, color = SemColors.Muted, fontSize = 11.sp)
                     Spacer(Modifier.height(6.dp))
-                    rep.lines.forEach { Text(it, color = SemColors.White, fontSize = 12.sp) }
+                    rep.lines.forEach { Text(it, color = SemColors.Cream, fontSize = 12.sp) }
                     Spacer(Modifier.height(6.dp))
-                    Text("Нажмите, чтобы закрыть", color = SemColors.Blue, fontSize = 11.sp)
+                    Text("Нажмите, чтобы закрыть", color = SemColors.Gold, fontSize = 11.sp)
                 }
             }
         }
 
-        // ---- Панель управления ----
-        Column(Modifier.fillMaxWidth().background(SemColors.Black).padding(top = 6.dp)) {
-            Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp)) {
-                Panel.entries.forEach { p ->
-                    val visible = controller.mode == CaptureMode.VIDEO || (p != Panel.FORMAT && p != Panel.FPS && p != Panel.STAB)
-                    if (visible) SemChip(p.title, panel == p) { panel = p }
+        // ---- Полоса фокусных расстояний (эквивалент 35 мм) ----
+        val base = cam?.eqMm
+        val zr = cam?.zoomRange
+        if (base != null && zr != null) {
+            val stops = focalStops.filter { mm -> mm.toFloat() / base in zr.lower..zr.upper }
+            val currentMm = (base * s.zoom).roundToInt()
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                stops.forEach { mm ->
+                    val active = abs(currentMm - mm) <= 1
+                    Box(
+                        Modifier.padding(end = 6.dp).size(40.dp)
+                            .border(1.5.dp, if (active) SemColors.Gold else Color.Transparent, CircleShape)
+                            .clickable { controller.setZoomForMm(mm) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("$mm", color = if (active) SemColors.Gold else SemColors.Cream, fontSize = 13.sp, fontWeight = if (active) FontWeight.Bold else FontWeight.Normal)
+                    }
                 }
+                Text("мм экв. · сейчас ${currentMm}мм", color = SemColors.Muted, fontSize = 10.sp)
             }
-            Box(Modifier.fillMaxWidth().height(118.dp).padding(horizontal = 12.dp, vertical = 6.dp)) {
-                if (cam != null) {
+        }
+
+        // ---- Панель настройки ----
+        val p = panel
+        if (p != null && cam != null) {
+            Column(Modifier.fillMaxWidth().background(SemColors.Graphite)) {
+                Row(Modifier.horizontalScroll(rememberScrollState()).padding(start = 8.dp, top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Outlined.Close, "Закрыть", tint = SemColors.Muted, modifier = Modifier.size(32.dp).clickable { panel = null }.padding(6.dp))
+                    Panel.entries.forEach { item ->
+                        val visible = video || (item != Panel.FORMAT && item != Panel.FPS && item != Panel.STAB)
+                        if (visible) SemChip(item.title, p == item) { panel = item }
+                    }
+                }
+                Box(Modifier.fillMaxWidth().height(118.dp).padding(horizontal = 12.dp, vertical = 6.dp)) {
                     PanelContent(
-                        panel = panel,
-                        controller = controller,
-                        cam = cam,
+                        panel = p, controller = controller, cam = cam,
                         showGrid = showGrid, onGrid = { showGrid = it },
                         showLevel = showLevel, onLevel = { showLevel = it },
                         showHisto = showHisto, onHisto = { showHisto = it },
                         guide = guide, onGuide = { guide = it },
                     )
-                } else {
-                    Text("Камера недоступна", color = SemColors.Red)
                 }
-            }
-            // ---- Режим и кнопка спуска ----
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Row(Modifier.weight(1f)) {
-                    CaptureMode.entries.forEach { m ->
-                        SemChip(m.title, controller.mode == m, enabled = !controller.isRecording) { controller.selectMode(m) }
-                    }
-                }
-                ShutterButton(
-                    mode = controller.mode,
-                    recording = controller.isRecording,
-                    enabled = !controller.busy || controller.isRecording,
-                ) {
-                    if (controller.mode == CaptureMode.VIDEO) controller.toggleRecording() else controller.takePhoto()
-                }
-                Spacer(Modifier.weight(1f))
             }
         }
+
+        // ---- Режимы и спуск ----
+        Row(
+            Modifier.fillMaxWidth().padding(top = 8.dp),
+            horizontalArrangement = Arrangement.Center,
+        ) {
+            UiMode.entries.forEach { m ->
+                Column(
+                    Modifier.clickable(enabled = !rec) { selectUiMode(m) }.padding(horizontal = 14.dp, vertical = 4.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Text(m.title, color = if (uiMode == m) SemColors.Cream else SemColors.Muted, fontSize = 15.sp,
+                        fontWeight = if (uiMode == m) FontWeight.SemiBold else FontWeight.Normal)
+                    Box(Modifier.padding(top = 3.dp).width(28.dp).height(2.dp)
+                        .background(if (uiMode == m) SemColors.Gold else Color.Transparent))
+                }
+            }
+        }
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                val minutes = opt?.let {
+                    val bps = it.bitrate.toLong() * s.fps / maxOf(1, it.frameRate) + 256_000L
+                    freeBytes * 8 / bps / 60
+                }
+                Text(if (video && minutes != null) "≈$minutes мин" else "${freeBytes / 1_073_741_824} ГБ", color = SemColors.Muted, fontSize = 11.sp)
+                Text(
+                    String.format(Locale.US, "%.0f°C · %s", batteryTemp, thermal),
+                    color = if (thermal == "норма" || thermal == "лёгкий нагрев") SemColors.Muted else SemColors.Amber, fontSize = 11.sp,
+                )
+                Text(exposureLine(controller), color = SemColors.Muted, fontSize = 10.sp, fontFamily = FontFamily.Monospace, maxLines = 1)
+            }
+            ShutterButton(
+                mode = controller.mode, recording = rec,
+                enabled = !controller.busy || rec,
+            ) {
+                if (video) controller.toggleRecording() else controller.takePhoto()
+            }
+            Spacer(Modifier.weight(1f))
+        }
+    }
+}
+
+@Composable
+private fun TopChip(text: String, hdr: Boolean = false, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(10.dp)
+    Text(
+        "$text ▾",
+        color = if (hdr) SemColors.Gold else SemColors.Cream,
+        fontSize = 13.sp,
+        fontWeight = FontWeight.Medium,
+        modifier = Modifier.padding(end = 6.dp)
+            .background(Color(0xFF1C1D1A), shape)
+            .border(1.dp, if (hdr) SemColors.GoldDeep else SemColors.Line, shape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+    )
+}
+
+@Composable
+private fun RailIcon(icon: ImageVector, active: Boolean, onClick: () -> Unit) {
+    Icon(
+        icon, null,
+        tint = if (active) SemColors.Gold else SemColors.Cream.copy(alpha = 0.75f),
+        modifier = Modifier.size(38.dp).clickable(onClick = onClick).padding(8.dp),
+    )
+}
+
+@Composable
+private fun Readout(label: String, value: String, manual: Boolean, onClick: () -> Unit) {
+    Column(
+        Modifier.width(62.dp).clickable(onClick = onClick).padding(vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(label, color = SemColors.Muted, fontSize = 9.sp)
+        Text(value, color = if (manual) SemColors.Gold else SemColors.Cream, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1)
     }
 }
 

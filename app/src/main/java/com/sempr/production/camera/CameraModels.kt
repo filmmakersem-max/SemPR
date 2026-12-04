@@ -29,16 +29,27 @@ enum class WbMode(val title: String, val awb: Int) {
 
 enum class StabMode(val title: String) { OFF("Выкл"), EIS("EIS"), PREVIEW("EIS+превью") }
 
+/**
+ * Вариант записи. [profile] != null — готовый профиль производителя (EncoderProfiles).
+ * [profile] == null — собственная конфигурация HEVC Main10 (запасной путь для HDR),
+ * помечается как экспериментальная; результат проверяется FileInspector.
+ */
 data class RecordingOption(
     val quality: String,
-    val profile: EncoderProfiles.VideoProfile,
+    val width: Int,
+    val height: Int,
+    val codec: Int,
+    val frameRate: Int,
+    val bitrate: Int,
     val hdr: HdrMode,
+    val profile: EncoderProfiles.VideoProfile?,
+    val codecProfile: Int = -1,
+    val codecLevel: Int = -1,
+    val experimental: Boolean = false,
 ) {
-    val width get() = profile.width
-    val height get() = profile.height
     val label: String
-        get() = "$quality · ${DeviceScanner.codecName(profile.codec)} · ${hdr.title}"
-    val size get() = Size(profile.width, profile.height)
+        get() = "$quality · ${DeviceScanner.codecName(codec)} · ${hdr.title}" + if (experimental) " · эксп." else ""
+    val size get() = Size(width, height)
 }
 
 data class CameraInfo(
@@ -46,6 +57,7 @@ data class CameraInfo(
     val chars: CameraCharacteristics,
     val isFront: Boolean,
     val label: String,
+    val eqMm: Int?,
     val sensorOrientation: Int,
     val isoRange: Range<Int>?,
     val exposureRange: Range<Long>?,

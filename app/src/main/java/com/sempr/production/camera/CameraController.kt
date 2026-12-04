@@ -18,6 +18,8 @@ import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.CamcorderProfile
 import android.media.ImageReader
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
@@ -138,6 +140,7 @@ class CameraController(private val context: Context) {
             chars = c,
             isFront = isFront,
             label = label,
+            eqMm = eq,
             sensorOrientation = c.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90,
             isoRange = c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE),
             exposureRange = c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE),
@@ -179,10 +182,50 @@ class CameraController(private val context: Context) {
                 if (hdrMode.rangeProfile !in cam.rangeProfiles) continue
                 if (cam.recorderSizes.isNotEmpty() && cam.recorderSizes.none { it.width == vp.width && it.height == vp.height }) continue
                 val key = "$name-${vp.codec}-${hdrMode.name}"
-                if (seen.add(key)) result += RecordingOption(name, vp, hdrMode)
+                if (seen.add(key)) {
+                    result += RecordingOption(name, vp.width, vp.height, vp.codec, vp.frameRate, vp.bitrate, hdrMode, vp)
+                }
+            }
+        }
+        // Запасной путь: камера умеет 10-бит HDR, а производитель не дал готовый профиль —
+        // собираем HEVC Main10 / HDR10 / HDR10+ вручную, если кодер это поддерживает.
+        if (Build.VERSION.SDK_INT >= 33) {
+            val bases = result.filter { it.hdr == HdrMode.SDR }.distinctBy { it.quality }.ifEmpty {
+                listOf(Size(3840, 2160) to "4K", Size(1920, 1080) to "1080p")
+                    .filter { (sz, _) -> cam.recorderSizes.any { it == sz } }
+                    .map { (sz, n) -> RecordingOption(n, sz.width, sz.height, MediaRecorder.VideoEncoder.HEVC, 30, if (sz.width >= 3840) 80_000_000 else 30_000_000, HdrMode.SDR, null) }
+            }
+            for (h in listOf(HdrMode.HLG, HdrMode.HDR10, HdrMode.HDR10_PLUS)) {
+                if (h.rangeProfile !in cam.rangeProfiles) continue
+                if (result.any { it.hdr == h }) continue
+                val cp = when (h) {
+                    HdrMode.HDR10 -> MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10
+                    HdrMode.HDR10_PLUS -> MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus
+                    else -> MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
+                }
+                val level = hevcMaxLevel(cp) ?: continue
+                for (b in bases) {
+                    result += RecordingOption(
+                        quality = b.quality, width = b.width, height = b.height,
+                        codec = MediaRecorder.VideoEncoder.HEVC, frameRate = b.frameRate,
+                        bitrate = maxOf(b.bitrate, if (b.width >= 3840) 80_000_000 else 30_000_000),
+                        hdr = h, profile = null, codecProfile = cp, codecLevel = level, experimental = true,
+                    )
+                }
             }
         }
         return result
+    }
+
+    private fun hevcMaxLevel(profile: Int): Int? {
+        for (info in MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos) {
+            if (!info.isEncoder) continue
+            if (info.supportedTypes.none { it.equals("video/hevc", ignoreCase = true) }) continue
+            val pls = runCatching { info.getCapabilitiesForType("video/hevc").profileLevels }.getOrNull() ?: continue
+            val lv = pls.filter { it.profile == profile }.maxOfOrNull { it.level }
+            if (lv != null) return lv
+        }
+        return null
     }
 
     // ---------- Жизненный цикл ----------
@@ -249,6 +292,19 @@ class CameraController(private val context: Context) {
         option = o
         hdr = o.hdr
         restartPreview()
+    }
+
+    /** Пресет «Кино»: 24 к/с и угол затвора 180°, если камера это позволяет. */
+    fun applyCinemaPreset() {
+        val cam = camera ?: return
+        val fps = if (24 in cam.availableFps()) 24 else settings.fps
+        update { it.copy(fps = fps, shutterAuto = !cam.manualSensor, useAngle = true, angle = 180f) }
+    }
+
+    fun setZoomForMm(mm: Int) {
+        val cam = camera ?: return
+        val base = cam.eqMm ?: return
+        update { it.copy(zoom = mm.toFloat() / base) }
     }
 
     fun update(transform: (ManualSettings) -> ManualSettings) {
@@ -574,14 +630,21 @@ class CameraController(private val context: Context) {
             recordPfd = pfd
 
             val fps = settings.fps
-            val bitrate = (opt.profile.bitrate.toLong() * fps / maxOf(1, opt.profile.frameRate))
+            val bitrate = (opt.bitrate.toLong() * fps / maxOf(1, opt.frameRate))
                 .coerceIn(4_000_000L, 400_000_000L).toInt()
 
             val rec = MediaRecorder(context)
             rec.setAudioSource(MediaRecorder.AudioSource.CAMCORDER)
             rec.setVideoSource(MediaRecorder.VideoSource.SURFACE)
             rec.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-            rec.setVideoProfile(opt.profile)
+            val vp = opt.profile
+            if (vp != null) {
+                rec.setVideoProfile(vp)
+            } else {
+                rec.setVideoEncoder(opt.codec)
+                rec.setVideoSize(opt.width, opt.height)
+                if (opt.codecProfile >= 0 && opt.codecLevel > 0) rec.setVideoEncodingProfileLevel(opt.codecProfile, opt.codecLevel)
+            }
             rec.setVideoFrameRate(fps)
             rec.setVideoEncodingBitRate(bitrate)
             rec.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
